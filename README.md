@@ -171,7 +171,7 @@ Pada halaman Administrator, **Sinkron Data** menjalankan satu alur:
 1. Membaca subnet `ROS7_L2TP_REMOTE_NETWORK` dan alamat server `ROS7_L2TP_LOCAL_ADDRESS` dari konfigurasi `.env` yang dimuat saat aplikasi mulai.
 2. Mencocokkan username L2TP tersimpan dengan secret server pusat. Membaca database, active, secret, dan NAT untuk menghindari penggunaan IP akun lain.
 3. Mempertahankan IP router jika sudah valid dalam subnet dan tidak bentrok. Jika tidak, mengambil IP host kosong pertama; alamat network, broadcast, dan server tidak dialokasikan.
-4. Memperbarui `local-address` serta `remote-address` secret L2TP dan rule NAT aplikasi `auto-webfig`/`auto-winbox`. Port publik mengikuti prefix + oktet terakhir IP.
+4. Memperbarui `local-address` serta `remote-address` secret L2TP dan rule NAT aplikasi `auto-webfig`/`auto-winbox`. Port publik memakai port tersimpan, atau prefix + oktet terakhir IP. Jika bentrok, dipilih port kosong berikutnya setelah port kandidat/terakhir layanan tersebut di database. Port WebFig/Winbox disimpan agar tautan remote dan penghapusan NAT tetap sesuai.
 5. Membaca ulang secret/NAT untuk verifikasi, kemudian menyimpan IP ke database. Alokasi memakai transaksi database untuk menyerialkan permintaan sinkron bersamaan.
 6. Bila sesi L2TP masih menggunakan alamat lama atau alamat lokal berubah, memutus hanya sesi akun terkait agar client menyambung kembali dengan konfigurasi baru. Sistem memeriksa koneksi ulang selama maksimal tiga jeda satu detik, di luar waktu request REST.
 7. Setelah L2TP tersedia pada IP tujuan, menyinkronkan pelanggan dan tagihan melalui API router.
@@ -195,3 +195,9 @@ mengalokasikan IP baru bila IP sekarang sudah sesuai dan tidak bentrok.
 
 Referensi: [RouterOS PPP AAA ? alamat secret dan disconnect sesi](https://manual.mikrotik.com/docs/authentication-authorization-accounting/ppp-aaa/),
 [RouterOS REST API](https://manual.mikrotik.com/docs/developer-guides/rest-api/).
+
+NAT remote aplikasi memakai `hotspot=!from-client`, sehingga tidak beririsan dengan
+rule jump Hotspot `hotspot=from-client`. Klien Hotspot tidak menggunakan NAT remote ini.
+Rule Hotspot tetap dipertahankan. Fallback port memeriksa NAT aktif serta reservasi port
+router lain di database; aturan catch-all yang benar-benar beririsan tetap menghentikan sinkron.
+Kolom `webfig_port` dan `winbox_port` ditambahkan otomatis saat aplikasi mulai.

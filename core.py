@@ -174,6 +174,9 @@ class MikroTikCore:
             str(row["name"])
             for row in conn.execute("PRAGMA table_info(routers)").fetchall()
         }
+        for port_column in ("webfig_port", "winbox_port"):
+            if port_column not in columns:
+                conn.execute(f"ALTER TABLE routers ADD COLUMN {port_column} INTEGER")
         if "address" not in columns:
             conn.execute("ALTER TABLE routers ADD COLUMN address TEXT NOT NULL DEFAULT ''")
         if "monthly_fee" not in columns:
@@ -1155,6 +1158,10 @@ class MikroTikCore:
         raise CoreError(f"IP remote-address {network} sudah habis.")
 
     def _calc_webfig_port_from_router_ip(self, router_ip: str) -> int:
+        with self._db() as conn:
+            saved = conn.execute("SELECT webfig_port FROM routers WHERE ip = ?", (str(router_ip).strip(),)).fetchone()
+        if saved and saved[0] is not None:
+            return int(saved[0])
         ip_text = str(router_ip or "").strip()
         try:
             addr = ipaddress.ip_address(ip_text)
@@ -1169,6 +1176,10 @@ class MikroTikCore:
         return port
 
     def _calc_winbox_port_from_router_ip(self, router_ip: str) -> int:
+        with self._db() as conn:
+            saved = conn.execute("SELECT winbox_port FROM routers WHERE ip = ?", (str(router_ip).strip(),)).fetchone()
+        if saved and saved[0] is not None:
+            return int(saved[0])
         ip_text = str(router_ip or "").strip()
         try:
             addr = ipaddress.ip_address(ip_text)

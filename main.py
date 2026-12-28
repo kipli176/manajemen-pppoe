@@ -258,14 +258,14 @@ def _build_proxy_port(ip_value: str, prefix: int) -> Optional[int]:
 
 
 def _build_webfig_url(ip_value: str) -> Optional[str]:
-    port = _build_proxy_port(ip_value, WEBFIG_PROXY_PREFIX)
+    port = core._calc_webfig_port_from_router_ip(ip_value) if _build_proxy_port(ip_value, WEBFIG_PROXY_PREFIX) is not None else None
     if port is None:
         return None
     return f"http://{WEBFIG_PROXY_HOST}:{port}"
 
 
 def _build_winbox_endpoint(ip_value: str) -> Optional[str]:
-    port = _build_proxy_port(ip_value, WINBOX_PROXY_PREFIX)
+    port = core._calc_winbox_port_from_router_ip(ip_value) if _build_proxy_port(ip_value, WINBOX_PROXY_PREFIX) is not None else None
     if port is None:
         return None
     return f"{WINBOX_PROXY_HOST}:{port}"

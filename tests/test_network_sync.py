@@ -19,7 +19,7 @@ class NetworkSyncTests(unittest.TestCase):
                          'local-address': '10.168.0.1', 'remote-address': '10.168.0.2'}]
         self.rules = [dict(zip(('.id', 'comment', 'dst-port', 'to-ports'), values),
                            chain='dstnat', action='dst-nat', protocol='tcp', disabled='false',
-                           **{'to-addresses': '10.168.0.2'}) for values in (
+                           **{'to-addresses': '10.168.0.2', 'hotspot': ''}) for values in (
             ('*1', 'auto-webfig pop=Test ip=10.168.0.2', '6002', '80'),
             ('*2', 'auto-winbox pop=Test ip=10.168.0.2', '7002', '8291'))]
         self.mutations = []
@@ -118,11 +118,34 @@ class NetworkSyncTests(unittest.TestCase):
         self.assertEqual(self.rules, [])
         self.assertEqual(self.secrets, self.original_secrets)
 
-    def test_port_collision_makes_no_changes(self):
-        self.rules.append({'.id': '*X', 'chain': 'dstnat', 'protocol': 'tcp', 'dst-port': '7000-7100'})
-        with self.assertRaises(CoreError):
-            self.sync()
+    def test_port_collision_allocates_persistent_fallback(self):
+        other = {'.id': '*X', 'chain': 'dstnat', 'protocol': 'tcp', 'dst-port': '7000-7100'}
+        self.rules.append(other)
+        result = self.sync()
+        self.assertEqual(result['winbox_port'], 7101)
+        self.assertEqual(self.core._calc_winbox_port_from_router_ip(result['ip']), 7101)
+        self.assertTrue(self.core._build_winbox_endpoint_from_router_ip(result['ip']).endswith(':7101'))
+        self.mutations.clear()
+        self.assertEqual(self.sync()['winbox_port'], 7101)
         self.assertEqual(self.mutations, [])
+        self.assertEqual(self.rules[-1], other)
+
+    def test_hotspot_jump_does_not_overlap_remote_management(self):
+        jump = {'.id': '*ED', 'chain': 'dstnat', 'action': 'jump',
+                'hotspot': 'from-client', 'jump-target': 'hotspot'}
+        self.rules = [copy.deepcopy(jump)]
+        result = self.sync()
+        self.assertEqual(result['nat_changed'], 2)
+        self.assertEqual(self.rules[0], jump)
+        self.assertTrue(all(r['hotspot'] == '!from-client' for r in self.rules[1:]))
+
+    def test_fallback_skips_database_ports_even_without_nat(self):
+        other = self.core.add_router('Other', '100.64.16.20', 8728, 'api', 'pass')
+        with self.core._db() as conn:
+            conn.execute('UPDATE routers SET webfig_port=6002, winbox_port=7002 WHERE id=?', (other,))
+        result = self.sync()
+        self.assertEqual(result['webfig_port'], 6003)
+        self.assertEqual(result['winbox_port'], 7003)
 
     def test_hotspot_dummy_does_not_block_recreating_managed_nat(self):
         dummy = {'.id': '*ED', 'chain': 'dstnat', 'action': 'passthrough',
@@ -139,11 +162,11 @@ class NetworkSyncTests(unittest.TestCase):
 
     def test_real_catch_all_remains_blocked_with_diagnostics(self):
         self.rules.append({'.id': '*ED', 'chain': 'dstnat', 'action': 'redirect',
-                           'protocol': 'tcp', 'comment': 'Hotspot', 'hotspot': 'from-client'})
+                           'protocol': 'tcp', 'comment': 'Catch-all'})
         with self.assertRaises(CoreError) as error:
             self.sync()
         message = str(error.exception)
-        for detail in ('*ED', 'action=redirect', 'dst-port=semua port', 'comment=Hotspot', 'hotspot=from-client'):
+        for detail in ('*ED', 'action=redirect', 'dst-port=semua port', 'comment=Catch-all'):
             self.assertIn(detail, message)
         self.assertNotIn('Sinkronisasi gagal:', message)
         self.assertEqual(self.mutations, [])

@@ -7,7 +7,7 @@ NAT_FIELDS = ('.id,chain,action,protocol,dst-port,dst-address,to-addresses,to-po
               'disabled,invalid,dynamic,comment,in-interface,in-interface-list,hotspot,jump-target')
 
 
-def nat_rule_conflicts(rule, port, destination=''):
+def nat_rule_conflicts(rule, port, destination='', exclude_hotspot_clients=False):
     """Check potential overlap, keeping unknown match conditions conservative."""
     if str(rule.get('disabled', '')).lower() in ('true', 'yes', '1'):
         return False
@@ -20,6 +20,8 @@ def nat_rule_conflicts(rule, port, destination=''):
     if rule.get('action') in ('passthrough', 'log'):
         return False
     if str(rule.get('protocol') or '').lower() not in ('', 'tcp', '6'):
+        return False
+    if exclude_hotspot_clients and 'from-client' in str(rule.get('hotspot') or '').split(','):
         return False
     rule_destination = str(rule.get('dst-address') or '').strip()
     if destination and rule_destination:
@@ -123,13 +125,23 @@ def sync_router_network(core, router_id, network, local_address, services, dst_a
             raise error_type(f'Tidak ada IP L2TP kosong dalam {subnet}.')
         source = 'existing' if target == router.ip else 'allocated'
         plans = []
+        reserved_ports = set()
+        previous_ports = {kind: [] for kind, _, _ in services}
+        for row in conn.execute('SELECT ip, webfig_port, winbox_port FROM routers WHERE id<>?', (router.id,)):
+            for kind, calculate, _ in services:
+                port = int(row[kind + '_port'] or calculate(row['ip']))
+                previous_ports[kind].append(port)
+                reserved_ports.add(port)
+        saved_ports = conn.execute('SELECT webfig_port, winbox_port FROM routers WHERE id=?', (router.id,)).fetchone()
+
         def normalized(key, value):
             if key == 'disabled':
                 return 'yes' if str(value).lower() in ('true', 'yes', '1') else 'no'
             return str(value)
 
         for kind, port_function, to_port in services:
-            old_port, new_port = port_function(router.ip), port_function(target)
+            old_port = port_function(router.ip)
+            new_port = int(saved_ports[kind + '_port'] or port_function(target))
             marker = f'auto-{kind} '
             owned = [r for r in rules if
                      str(r.get('comment', '')).startswith(marker)
@@ -141,15 +153,26 @@ def sync_router_network(core, router_id, network, local_address, services, dst_a
                 raise error_type(f'Rule NAT {kind} ganda; rapikan rule sebelum sinkronisasi.')
             current = owned[0] if owned else None
             effective_destination = dst_address or (current or {}).get('dst-address', '')
-            for rule in rules:
-                if rule is current:
-                    continue
-                if nat_rule_conflicts(rule, new_port, effective_destination):
-                    raise error_type(nat_conflict_detail(rule, new_port))
+            def conflicts(port):
+                return [rule for rule in rules if rule is not current and
+                        nat_rule_conflicts(rule, port, effective_destination, exclude_hotspot_clients=True)]
+            blocking = conflicts(new_port)
+            if blocking or new_port in reserved_ports:
+                # A catch-all cannot be solved by incrementing ports.
+                catch_all = next((r for r in blocking if not str(r.get('dst-port') or '').strip()), None)
+                if catch_all:
+                    raise error_type(nat_conflict_detail(catch_all, new_port))
+                start = max([new_port] + previous_ports[kind]) + 1
+                new_port = next((port for port in range(start, 65536)
+                                 if port not in reserved_ports and not conflicts(port)), None)
+                if new_port is None:
+                    raise error_type(f'Tidak tersedia port NAT kosong untuk {kind}.')
+            reserved_ports.add(new_port)
             desired = {
                 'chain': 'dstnat', 'action': 'dst-nat', 'protocol': 'tcp',
                 'dst-port': str(new_port), 'to-addresses': target, 'to-ports': str(to_port),
                 'disabled': 'no', 'comment': f'auto-{kind} pop={router.label} ip={target}',
+                'hotspot': '!from-client',
             }
             if dst_address:
                 ipaddress.IPv4Address(dst_address)
@@ -191,9 +214,11 @@ def sync_router_network(core, router_id, network, local_address, services, dst_a
         for _, desired in plans:
             if not any(all(normalized(k, rule.get(k, '')) == v for k, v in desired.items()) for rule in confirmed):
                 raise error_type('Verifikasi NAT setelah pembaruan gagal.')
-        conn.execute('UPDATE routers SET ip=?, l2tp_secret_id=? WHERE id=?', (target, secret['.id'], router.id))
+        conn.execute('UPDATE routers SET ip=?, l2tp_secret_id=?, webfig_port=?, winbox_port=? WHERE id=?',
+                     (target, secret['.id'], int(plans[0][1]['dst-port']), int(plans[1][1]['dst-port']), router.id))
         return dict(label=router.label, old_ip=router.ip, ip=target, source=source,
                     nat_changed=changed, secret_changed=bool(secret_changes), warnings=[],
+                    webfig_port=int(plans[0][1]['dst-port']), winbox_port=int(plans[1][1]['dst-port']),
                     l2tp_username=name, reconnect_local_changed='local-address' in secret_changes)
 
     try:
