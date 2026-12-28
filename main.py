@@ -24,6 +24,7 @@ from core import (
     MikroTikCore,
     ROUTER_BASE_FEE_PER_USER,
     ROUTER_BILLING_DAY,
+    ROS7_L2TP_LOCAL_ADDRESS,
     ROS7_WEBFIG_PROXY_HOST,
     ROS7_WEBFIG_PORT_PREFIX,
     ROS7_WINBOX_PROXY_HOST,
@@ -370,7 +371,7 @@ def _build_billing_login_context(router_id: int) -> Dict[str, Any]:
             "connect_to": "server.kipli.net",
             "username": str(router.l2tp_username or "").strip(),
             "password": str(router.l2tp_password or "").strip(),
-            "local_address": "10.168.0.1",
+            "local_address": ROS7_L2TP_LOCAL_ADDRESS,
             "remote_address": str(router.ip or "").strip(),
             "active_uptime": "",
             "active_address": "",
@@ -522,7 +523,7 @@ def billing_login_post(router_id: int):
         )
         session[_billing_session_key(router_id)] = True
         session[_billing_session_time_key(router_id)] = int(time.time())
-        session["billing_login_ok"] = "Login berhasil. Data user & tagihan tersinkron dari router terbaru."
+        session["billing_login_ok"] = "Login berhasil. Sinkronisasi data pelanggan dan tagihan dilakukan manual oleh admin."
         session.permanent = True
         _RATE_LIMIT_STORE.pop(rate_key, None)
         session["_form_csrf_token"] = secrets.token_urlsafe(32)
@@ -971,8 +972,8 @@ def billing_api_request_qris(router_id: int):
     except CoreError as exc:
         return _json_error(str(exc), 500)
 
-    sent_admin = int(result.get("sent_admin", 0) or 0)
-    if sent_admin <= 0:
+    sent_router = int(result.get("sent_router", 0) or 0)
+    if sent_router <= 0:
         failed_items = result.get("failed") or []
         if failed_items:
             detail = "; ".join(
@@ -980,8 +981,8 @@ def billing_api_request_qris(router_id: int):
                 for item in failed_items
             )
         else:
-            detail = "Nomor admin tidak tersedia atau gateway menolak request."
-        return _json_error(f"Permintaan QRIS gagal dikirim ke admin. {detail}", 502)
+            detail = "Nomor WhatsApp pemilik router tidak tersedia atau gateway menolak request."
+        return _json_error(f"QRIS gagal dikirim ke WhatsApp pemilik router. {detail}", 502)
 
     return jsonify({"ok": True, **result})
 
@@ -996,6 +997,26 @@ def administrator():
         index_error=session.pop("index_error", None),
         index_ok=session.pop("index_ok", None),
     )
+
+
+@app.post("/routers/sync")
+@admin_required
+def sync_router():
+    if not _is_valid_form_csrf():
+        session["index_error"] = "Token form tidak valid. Muat ulang halaman lalu coba lagi."
+        return redirect(url_for("administrator"))
+    try:
+        router_id = int(request.form.get("router_id") or "")
+        result = core.sync_router_data(router_id)
+        session["index_ok"] = (
+            f"Sinkronisasi {result['label']} berhasil: {result['user_count']} pelanggan, "
+            f"tagihan router Rp {result['monthly_fee']:,}."
+        )
+    except ValueError:
+        session["index_error"] = "Router ID tidak valid."
+    except Exception as exc:
+        session["index_error"] = f"Sinkronisasi gagal: {exc}"
+    return redirect(url_for("administrator"))
 
 
 @app.post("/routers/add")
@@ -1146,4 +1167,4 @@ def api_router_billing_notify():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    app.run(host="0.0.0.0", port=5500, debug=True)

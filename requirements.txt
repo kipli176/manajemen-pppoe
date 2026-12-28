@@ -1,2 +1,4 @@
 Flask>=3.0,<4.0
 routeros-api>=0.18.1
+qrcode[pil]>=7.4,<9
+Pillow>=10.1,<13

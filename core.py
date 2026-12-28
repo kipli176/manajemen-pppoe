@@ -15,6 +15,7 @@ from urllib import error as urlerror
 from urllib import request as urlrequest
 
 import routeros_api
+from qris import DEFAULT_STATIC_PAYLOAD, qris_image_data_uri
 
 
 class CoreError(Exception):
@@ -49,6 +50,10 @@ ROUTER_BASE_FEE_PER_USER = 500
 ROUTER_REMINDER_DAY = max(1, ROUTER_BILLING_DAY - 3)
 ADMIN_WA_NUMBER = os.environ.get("ADMIN_WA_NUMBER", "").strip()
 WA_GATEWAY_URL = os.environ.get("WA_GATEWAY_URL", "").strip()
+WA_SEND_MESSAGE_URL = os.environ.get("WA_SEND_MESSAGE_URL", WA_GATEWAY_URL or "https://wa.sukipli.work/send-message").strip()
+WA_SEND_IMAGE_URL = os.environ.get("WA_SEND_IMAGE_URL", "https://wa.sukipli.work/send-image").strip()
+WA_QRIS_STATIC_PAYLOAD = os.environ.get("WA_QRIS_STATIC_PAYLOAD", DEFAULT_STATIC_PAYLOAD).strip()
+WA_TIMEOUT = int(os.environ.get("WA_TIMEOUT", "20"))
 WA_HTTP_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -62,8 +67,8 @@ ROS7_REST_VERIFY_SSL = _env_bool("ROS7_REST_VERIFY_SSL", "1")
 ROS7_L2TP_SECRET_PROFILE = os.environ.get("ROS7_L2TP_SECRET_PROFILE", "default")
 ROS7_L2TP_DEFAULT_PASSWORD = os.environ.get("ROS7_L2TP_DEFAULT_PASSWORD", "").strip()
 ROS7_L2TP_CONNECT_TO = os.environ.get("ROS7_L2TP_CONNECT_TO", "server.kipli.net")
-ROS7_L2TP_LOCAL_ADDRESS = os.environ.get("ROS7_L2TP_LOCAL_ADDRESS", "10.168.0.1")
-ROS7_L2TP_REMOTE_NETWORK = os.environ.get("ROS7_L2TP_REMOTE_NETWORK", "10.168.0.0/24")
+ROS7_L2TP_LOCAL_ADDRESS = os.environ.get("ROS7_L2TP_LOCAL_ADDRESS", "100.64.16.1")
+ROS7_L2TP_REMOTE_NETWORK = os.environ.get("ROS7_L2TP_REMOTE_NETWORK", "100.64.16.0/24")
 ROS7_L2TP_USERNAME_PREFIX = os.environ.get("ROS7_L2TP_USERNAME_PREFIX", "billing")
 ROS7_WEBFIG_PROXY_HOST = os.environ.get("WEBFIG_PROXY_HOST", "server.kipli.net")
 ROS7_WEBFIG_PORT_PREFIX = int(os.environ.get("WEBFIG_PROXY_PREFIX", "6000"))
@@ -257,7 +262,7 @@ class MikroTikCore:
         l2tp_username: str = "",
         l2tp_password: str = "",
         l2tp_secret_id: str = "",
-        run_initial_billing_sync: bool = True,
+        run_initial_billing_sync: bool = False,
     ) -> int:
         router_id = 0
         with self._db() as conn:
@@ -268,7 +273,7 @@ class MikroTikCore:
                     l2tp_username, l2tp_password, l2tp_secret_id,
                     paid_until_month, billing_updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                 """,
                 (
                     label.strip(),
@@ -490,20 +495,6 @@ class MikroTikCore:
                 (owner_username, owner_password, int(router_id)),
             )
 
-        # Setelah owner login berhasil, langsung sync user active+secret untuk update payment_state
-        # dan monthly_fee router. Ini menggantikan mekanisme snapshot H-5.
-        try:
-            with self._db() as conn:
-                self._refresh_router_monthly_fee(
-                    conn,
-                    int(router_id),
-                    now=datetime.now(),
-                    force=True,
-                )
-        except CoreError:
-            # Login tetap dianggap sukses meskipun sync billing sesaat gagal.
-            pass
-
         identity = identity_rows[0] if identity_rows else {"name": router.label}
         return {
             "router_id": int(router_id),
@@ -516,7 +507,7 @@ class MikroTikCore:
         l2tp_username = str(router.l2tp_username or "").strip()
         l2tp_password = str(router.l2tp_password or "").strip() or str(ROS7_L2TP_DEFAULT_PASSWORD or "").strip()
         remote_address = str(router.ip or "").strip()
-        local_address = str(ROS7_L2TP_LOCAL_ADDRESS or "10.168.0.1").strip()
+        local_address = str(ROS7_L2TP_LOCAL_ADDRESS or "100.64.16.1").strip()
         connect_to = str(ROS7_L2TP_CONNECT_TO or "server.kipli.net").strip()
 
         result: Dict[str, Any] = {
@@ -856,14 +847,26 @@ class MikroTikCore:
         return f"Rp {int(amount):,}".replace(",", ".")
 
     def _send_wa_message(self, number: str, message: str) -> Dict[str, Any]:
+        return self._send_wa_payload(number, WA_SEND_MESSAGE_URL, {"message": message})
+
+    def _send_wa_billing(self, number: str, message: str, amount: int) -> Dict[str, Any]:
+        if amount <= 0:
+            return self._send_wa_message(number, message)
+        try:
+            image = qris_image_data_uri(WA_QRIS_STATIC_PAYLOAD, amount)
+            return self._send_wa_payload(number, WA_SEND_IMAGE_URL, {"image": image, "caption": message})
+        except Exception as exc:
+            return {"ok": False, "error": f"Gagal menyiapkan/mengirim QRIS: {exc}"}
+
+    def _send_wa_payload(self, number: str, url: str, content: Dict[str, Any]) -> Dict[str, Any]:
         target = self._normalize_wa_number(number)
         if not target:
             return {"ok": False, "error": "Nomor WA kosong"}
-        if not str(WA_GATEWAY_URL or "").strip():
-            return {"ok": False, "error": "Konfigurasi WA_GATEWAY_URL belum diisi", "number": target}
-        payload = json.dumps({"number": target, "message": message}).encode("utf-8")
+        if not str(url or "").strip():
+            return {"ok": False, "error": "URL gateway WhatsApp belum diisi", "number": target}
+        payload = json.dumps({"number": target, **content}).encode("utf-8")
         req = urlrequest.Request(
-            WA_GATEWAY_URL,
+            url,
             data=payload,
             method="POST",
             headers={
@@ -873,8 +876,14 @@ class MikroTikCore:
             },
         )
         try:
-            with urlrequest.urlopen(req, timeout=20) as resp:
+            with urlrequest.urlopen(req, timeout=WA_TIMEOUT) as resp:
                 body = resp.read().decode("utf-8", errors="replace")
+                try:
+                    data = json.loads(body)
+                except ValueError:
+                    data = None
+                if isinstance(data, dict) and (data.get("ok") is False or data.get("success") is False or data.get("error")):
+                    return {"ok": False, "error": str(data.get("error") or data.get("message") or "Gateway menolak pengiriman"), "number": target}
                 return {
                     "ok": True,
                     "status": getattr(resp, "status", 200),
@@ -1144,7 +1153,7 @@ class MikroTikCore:
             if candidate in used:
                 continue
             return str(candidate)
-        raise CoreError("IP remote-address 10.168.0.0/24 sudah habis.")
+        raise CoreError(f"IP remote-address {network} sudah habis.")
 
     def _calc_webfig_port_from_router_ip(self, router_ip: str) -> int:
         ip_text = str(router_ip or "").strip()
@@ -1390,7 +1399,7 @@ class MikroTikCore:
         if not secret_password:
             raise CoreError("Konfigurasi ROS7_L2TP_DEFAULT_PASSWORD belum diisi.")
         secret_profile = str(ROS7_L2TP_SECRET_PROFILE or "default").strip() or "default"
-        local_address = str(ROS7_L2TP_LOCAL_ADDRESS or "10.168.0.1").strip()
+        local_address = str(ROS7_L2TP_LOCAL_ADDRESS or "100.64.16.1").strip()
         remote_address = self._allocate_l2tp_remote_address(
             extra_used_ips=[router_ip] if str(router_ip or "").strip() else None
         )
@@ -1582,14 +1591,15 @@ class MikroTikCore:
         ]
         if purpose == "reminder":
             lines.append("\u23f0 Pengingat H-3: mohon siapkan pembayaran sebelum jatuh tempo.")
-            lines.append("\U0001F64C Admin akan kirim barcode QRIS ke nomor ini.")
+            if due_current_cycle > 0:
+                lines.append("\U0001F64C Scan QRIS terlampir sesuai nominal tagihan.")
         elif purpose == "paid":
             lines.append("\U0001F389 Pembayaran diterima. Terima kasih, layanan tetap aktif.")
         elif purpose == "request_qris":
-            lines.append("\U0001F4E9 Mohon kirim kode QRIS pembayaran untuk router ini.")
-            lines.append("\U0001F3F7\ufe0f Setelah transfer, admin akan segera mengaktifkannya.")
+            lines.append("\U0001F4E9 QRIS pembayaran sesuai nominal tagihan terlampir.")
+            lines.append("\U0001F3F7\ufe0f Setelah transfer, kirim bukti pembayaran untuk diperiksa admin.")
         else:
-            lines.append("\U0001F4EC Notifikasi ini dikirim hanya untuk pengingat saja.")
+            lines.append("\U0001F4EC Silakan lakukan pembayaran jika masih ada tagihan.")
         return "\n".join(lines)
 
     def run_hourly_router_billing_check(self, now: Optional[datetime] = None) -> Dict[str, Any]:
@@ -1602,7 +1612,7 @@ class MikroTikCore:
             "day": int(current_dt.day),
             "ran_billing": False,
             "updated_routers": 0,
-            "billing_reason": "sync_moved_to_login",
+            "billing_reason": "manual_admin_sync",
             "ran_reminder": False,
             "reminder_day": ROUTER_REMINDER_DAY,
             "reminder_sent": 0,
@@ -1640,13 +1650,7 @@ class MikroTikCore:
             for row in router_rows:
                 router_item = dict(row)
                 router_id = int(router_item["id"])
-                try:
-                    source = self._collect_payment_user_sources(router_id)
-                    sync_names = list(source.get("user_names") or [])
-                    self._sync_payment_state_rows(conn, router_id, sync_names, prune_missing=True)
-                    user_count = len(sync_names)
-                except CoreError:
-                    user_count = self._count_router_payment_users(conn, router_id)
+                user_count = self._count_router_payment_users(conn, router_id)
                 summary = self._build_router_billing_summary_from_row(
                     router_item,
                     current_dt,
@@ -1664,6 +1668,7 @@ class MikroTikCore:
                         "router_label": str(router_item["label"]),
                         "router_wa": str(router_item.get("wa_number") or ""),
                         "message": message,
+                        "amount": int(summary.get("amount_due_current_cycle") or 0),
                     }
                 )
             self._set_app_state(conn, "router_billing_reminder_last_run_date", today)
@@ -1672,13 +1677,13 @@ class MikroTikCore:
         for payload in reminder_payloads:
             router_wa = self._normalize_wa_number(payload["router_wa"])
             if router_wa:
-                wa_result = self._send_wa_message(router_wa, payload["message"])
+                wa_result = self._send_wa_billing(router_wa, payload["message"], payload["amount"])
                 if wa_result.get("ok"):
                     sent += 1
 
             admin_result = self._send_wa_message(
                 ADMIN_WA_NUMBER,
-                f"\U0001F4E2 Reminder untuk router {payload['router_label']}\n\n{payload['message']}\n\n\U0001F4A1 Mohon kirim barcode QRIS ke nomor router terkait.",
+                f"\U0001F4E2 Reminder untuk router {payload['router_label']}\n\n{payload['message']}\n\n\U0001F4A1 Periksa bukti pembayaran sebelum menandai lunas.",
             )
             if admin_result.get("ok"):
                 sent += 1
@@ -1688,6 +1693,20 @@ class MikroTikCore:
         result["reminder_reason"] = "executed"
 
         return result
+
+    def sync_router_data(self, router_id: int) -> Dict[str, Any]:
+        # Ambil kedua sumber sebelum menulis agar kegagalan koneksi tidak mengubah data.
+        source = self._collect_payment_user_sources(router_id)
+        router = source["router"]
+        names = list(source["user_names"])
+        monthly_fee = len(names) * ROUTER_BASE_FEE_PER_USER
+        with self._db() as conn:
+            self._sync_payment_state_rows(conn, router.id, names, prune_missing=True)
+            conn.execute(
+                "UPDATE routers SET monthly_fee = ?, billing_updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (monthly_fee, router.id),
+            )
+        return {"label": router.label, "user_count": len(names), "monthly_fee": monthly_fee}
 
     def _refresh_router_monthly_fee(
         self,
@@ -1801,7 +1820,12 @@ class MikroTikCore:
         router_wa = self._normalize_wa_number(billing.get("wa_number"))
         admin_wa = self._normalize_wa_number(ADMIN_WA_NUMBER)
 
-        send_to_router = purpose in {"manual", "reminder", "paid"}
+        amount = int(billing.get("amount_due_current_cycle") or 0)
+        if purpose == "request_qris" and amount <= 0:
+            raise CoreError("Tidak ada nominal tagihan yang perlu dibayar. Minta admin sinkron data jika tagihan belum tersedia.")
+        if purpose == "request_qris" and not router_wa:
+            raise CoreError("Nomor WhatsApp pemilik router belum diisi.")
+        send_to_router = purpose in {"manual", "reminder", "paid", "request_qris"}
         send_to_admin = purpose in {"manual", "reminder", "request_qris"}
 
         if send_to_router and router_wa:
@@ -1810,7 +1834,7 @@ class MikroTikCore:
         if send_to_admin and admin_wa and admin_wa not in targets:
             admin_message = (
                 f"\U0001F4E2 Notifikasi router {router_label}\n\n{message}\n\n"
-                "\U0001F4A1 Mohon kirim barcode QRIS ke nomor router terkait dan update status pembayaran router."
+                "\U0001F4A1 Periksa bukti pembayaran sebelum memperbarui status pembayaran router."
             )
             admin_result = self._send_wa_message(admin_wa, admin_message)
             sent_admin = 1 if admin_result.get("ok") else 0
@@ -1827,7 +1851,7 @@ class MikroTikCore:
 
         sent_router = 0
         for number in targets:
-            send_result = self._send_wa_message(number, message)
+            send_result = self._send_wa_billing(number, message, 0 if purpose == "paid" else amount)
             if send_result.get("ok"):
                 sent_router += 1
             else:
@@ -2077,7 +2101,6 @@ class MikroTikCore:
         online_names = set(source.get("online_names") or set())
 
         with self._db() as conn:
-            self._sync_payment_state_rows(conn, router.id, user_names, prune_missing=True)
             rows = conn.execute(
                 """
                 SELECT secret_name, monthly_fee, paid_until_month

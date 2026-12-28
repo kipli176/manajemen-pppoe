@@ -1085,16 +1085,16 @@
     apiFetch(
       "/billing/api/" + routerId + "/request-qris",
       { method: "POST" },
-      { showLoader: true, loadingText: "Mengirim permintaan QRIS ke admin..." }
+      { showLoader: true, loadingText: "Mengirim QRIS ke WhatsApp..." }
     )
       .then(function (data) {
-        setStatus("Permintaan QRIS berhasil dikirim ke admin.", false);
+        setStatus("QRIS berhasil dikirim ke WhatsApp Anda.", false);
         if (info) {
-          info.textContent = "Permintaan QRIS sudah terkirim. Tunggu balasan admin.";
+          info.textContent = "Periksa WhatsApp Anda untuk gambar QRIS sesuai nominal tagihan.";
         }
-        var sentAdmin = Number(data.sent_admin || 0);
-        if (sentAdmin <= 0 && info) {
-          info.textContent = "Permintaan terkirim, tapi admin belum menerima. Coba ulang.";
+        var sentRouter = Number(data.sent_router || 0);
+        if (sentRouter <= 0 && info) {
+          info.textContent = "QRIS belum terkirim ke WhatsApp Anda. Coba ulang.";
         }
       })
       .catch(function (err) {
@@ -1103,7 +1103,7 @@
       })
       .finally(function () {
         btn.disabled = false;
-        btn.textContent = "\uD83D\uDCE8 Kirim Permintaan QRIS ke Admin";
+        btn.textContent = "\uD83D\uDCE8 Kirim QRIS ke WhatsApp";
       });
   }
 

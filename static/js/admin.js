@@ -290,6 +290,14 @@
       if (action.indexOf("/routers/pay") === 0) text = "Memproses pembayaran router...";
       if (action.indexOf("/routers/delete") === 0) text = "Menghapus router...";
       if (action.indexOf("/routers/edit") === 0) text = "Menyimpan perubahan router...";
+      if (action.indexOf("/routers/sync") === 0) {
+        text = "Menyinkronkan pelanggan dan tagihan router...";
+        var button = form.querySelector('button[type="submit"]');
+        if (button) {
+          button.disabled = true;
+          button.textContent = "Menyinkronkan...";
+        }
+      }
       beginLoading(text);
     });
   }
