@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from core import CoreError, MikroTikCore
+from network_sync import nat_rule_conflicts
 
 
 class NetworkSyncTests(unittest.TestCase):
@@ -123,6 +124,30 @@ class NetworkSyncTests(unittest.TestCase):
             self.sync()
         self.assertEqual(self.mutations, [])
 
+    def test_hotspot_dummy_does_not_block_recreating_managed_nat(self):
+        dummy = {'.id': '*ED', 'chain': 'dstnat', 'action': 'passthrough',
+                 'dynamic': 'true', 'comment': 'special dummy rule to show fasttrack counters'}
+        self.rules = [copy.deepcopy(dummy)]
+        self.assertEqual(self.sync()['nat_changed'], 2)
+        self.assertEqual(self.rules[0], dummy)
+        self.assertEqual(len(self.rules), 3)
+
+    def test_disabled_rule_does_not_block_sync(self):
+        self.rules.append({'.id': '*ED', 'chain': 'dstnat', 'action': 'dst-nat',
+                           'protocol': 'tcp', 'dst-port': '6002', 'disabled': 'true'})
+        self.assertEqual(self.sync()['ip'], '100.64.16.2')
+
+    def test_real_catch_all_remains_blocked_with_diagnostics(self):
+        self.rules.append({'.id': '*ED', 'chain': 'dstnat', 'action': 'redirect',
+                           'protocol': 'tcp', 'comment': 'Hotspot', 'hotspot': 'from-client'})
+        with self.assertRaises(CoreError) as error:
+            self.sync()
+        message = str(error.exception)
+        for detail in ('*ED', 'action=redirect', 'dst-port=semua port', 'comment=Hotspot', 'hotspot=from-client'):
+            self.assertIn(detail, message)
+        self.assertNotIn('Sinkronisasi gagal:', message)
+        self.assertEqual(self.mutations, [])
+
     def test_exhausted_subnet_and_read_failure_make_no_changes(self):
         self.core.add_router('Other', '100.64.16.2', 8728, 'api', 'pass')
         with patch('core.ROS7_L2TP_REMOTE_NETWORK', '100.64.16.0/30'), self.assertRaisesRegex(CoreError, 'Tidak ada IP'):
@@ -197,3 +222,27 @@ class NetworkSyncTests(unittest.TestCase):
             with client.session_transaction() as session:
                 # The template consumed the flash messages on GET.
                 self.assertNotIn('index_error', session)
+
+
+class NatConflictTests(unittest.TestCase):
+    def test_non_intercepting_rules(self):
+        for extra in ({'disabled': 'true'}, {'disabled': True}, {'invalid': 'true'},
+                      {'action': 'passthrough'}, {'action': 'log'},
+                      {'protocol': 'udp'}, {'chain': 'srcnat'}):
+            with self.subTest(extra=extra):
+                rule = {'chain': 'dstnat', 'action': 'dst-nat', **extra}
+                self.assertFalse(nat_rule_conflicts(rule, 6013))
+
+    def test_explicit_different_destination_is_not_a_collision(self):
+        rule = {'chain': 'dstnat', 'action': 'dst-nat', 'dst-port': '6013', 'dst-address': '192.0.2.1'}
+        self.assertFalse(nat_rule_conflicts(rule, 6013, '192.0.2.2'))
+        self.assertTrue(nat_rule_conflicts(rule, 6013, '192.0.2.0/24'))
+        self.assertTrue(nat_rule_conflicts(rule, 6013))
+
+    def test_real_port_and_catch_all_conflicts(self):
+        for action in ('dst-nat', 'redirect', 'netmap', 'accept', 'jump'):
+            for ports in ('', '6013', '6000-6020', '80, 6010-6015'):
+                with self.subTest(action=action, ports=ports):
+                    rule = {'chain': 'dstnat', 'action': action, 'protocol': '6', 'dst-port': ports}
+                    self.assertTrue(nat_rule_conflicts(rule, 6013))
+        self.assertFalse(nat_rule_conflicts({'chain': 'dstnat', 'action': 'dst-nat', 'dst-port': '80,443'}, 6013))

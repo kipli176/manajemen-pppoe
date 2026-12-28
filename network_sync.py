@@ -3,6 +3,69 @@ import ipaddress
 import time
 
 
+NAT_FIELDS = ('.id,chain,action,protocol,dst-port,dst-address,to-addresses,to-ports,'
+              'disabled,invalid,dynamic,comment,in-interface,in-interface-list,hotspot,jump-target')
+
+
+def nat_rule_conflicts(rule, port, destination=''):
+    """Check potential overlap, keeping unknown match conditions conservative."""
+    if str(rule.get('disabled', '')).lower() in ('true', 'yes', '1'):
+        return False
+    if str(rule.get('invalid', '')).lower() in ('true', 'yes', '1'):
+        return False
+    if rule.get('chain') != 'dstnat':
+        return False
+    # These actions continue traversal and do not reserve/redirect a port.
+    # In particular, RouterOS can expose a dynamic Hotspot dummy passthrough rule.
+    if rule.get('action') in ('passthrough', 'log'):
+        return False
+    if str(rule.get('protocol') or '').lower() not in ('', 'tcp', '6'):
+        return False
+    rule_destination = str(rule.get('dst-address') or '').strip()
+    if destination and rule_destination:
+        try:
+            if not ipaddress.ip_network(destination, strict=False).overlaps(
+                ipaddress.ip_network(rule_destination, strict=False)
+            ):
+                return False
+        except ValueError:
+            pass
+    spec = str(rule.get('dst-port') or '').strip()
+    if not spec:
+        # A real catch-all dst-nat/redirect/accept/jump may still intercept traffic.
+        return True
+    for part in spec.split(','):
+        try:
+            bounds = part.strip().split('-')
+            if len(bounds) not in (1, 2):
+                return True
+            first, last = int(bounds[0]), int(bounds[-1])
+            if not (1 <= first <= last <= 65535):
+                return True
+            if first <= port <= last:
+                return True
+        except ValueError:
+            return True
+    return False
+
+
+def nat_conflict_detail(rule, port):
+    values = {
+        'action': rule.get('action') or '(tidak tersedia)',
+        'protocol': rule.get('protocol') or 'semua',
+        'dst-port': rule.get('dst-port') or 'semua port',
+        'dst-address': rule.get('dst-address') or 'semua alamat',
+        'to-addresses': rule.get('to-addresses') or '-',
+        'to-ports': rule.get('to-ports') or '-',
+        'comment': rule.get('comment') or '-',
+    }
+    for key in ('in-interface', 'in-interface-list', 'hotspot', 'jump-target'):
+        if rule.get(key):
+            values[key] = rule[key]
+    detail = ', '.join(f'{key}={value}' for key, value in values.items())
+    return f'Port {port} berpotensi bertabrakan dengan rule NAT {rule.get(".id", "?")}: {detail}'
+
+
 def sync_router_network(core, router_id, network, local_address, services, dst_address, error_type):
     undo = []
 
@@ -40,7 +103,7 @@ def sync_router_network(core, router_id, network, local_address, services, dst_a
         used.update(str(r['ip']) for r in others)
         used.update(str(r.get('address', '')) for r in active if r.get('name') != name)
         used.update(str(r.get('remote-address', '')) for r in secrets if r.get('name') != name)
-        rules = read('/ip/firewall/nat', '.id,chain,action,protocol,dst-port,dst-address,to-addresses,to-ports,disabled,comment')
+        rules = read('/ip/firewall/nat', NAT_FIELDS)
         # Reserve destinations belonging to other rules as well.
         for rule in rules:
             destination = str(rule.get('to-addresses', ''))
@@ -59,21 +122,6 @@ def sync_router_network(core, router_id, network, local_address, services, dst_a
         if target is None:
             raise error_type(f'Tidak ada IP L2TP kosong dalam {subnet}.')
         source = 'existing' if target == router.ip else 'allocated'
-        def occupies(rule, port):
-            if rule.get('chain') != 'dstnat' or rule.get('protocol') not in (None, '', 'tcp', '6'):
-                return False
-            spec = str(rule.get('dst-port') or '')
-            if not spec:
-                return True
-            for part in spec.split(','):
-                try:
-                    bounds = part.split('-')
-                    if int(bounds[0]) <= port <= int(bounds[-1]):
-                        return True
-                except ValueError:
-                    return True
-            return False
-
         plans = []
         def normalized(key, value):
             if key == 'disabled':
@@ -92,11 +140,12 @@ def sync_router_network(core, router_id, network, local_address, services, dst_a
             if len(owned) > 1:
                 raise error_type(f'Rule NAT {kind} ganda; rapikan rule sebelum sinkronisasi.')
             current = owned[0] if owned else None
+            effective_destination = dst_address or (current or {}).get('dst-address', '')
             for rule in rules:
                 if rule is current:
                     continue
-                if occupies(rule, new_port):
-                    raise error_type(f'Port {new_port} bertabrakan dengan rule NAT lain ({rule.get(".id", "?")}).')
+                if nat_rule_conflicts(rule, new_port, effective_destination):
+                    raise error_type(nat_conflict_detail(rule, new_port))
             desired = {
                 'chain': 'dstnat', 'action': 'dst-nat', 'protocol': 'tcp',
                 'dst-port': str(new_port), 'to-addresses': target, 'to-ports': str(to_port),
@@ -138,7 +187,7 @@ def sync_router_network(core, router_id, network, local_address, services, dst_a
         if not any(r.get('.id') == secret['.id'] and r.get('name') == name and
                    all(str(r.get(k, '')) == v for k, v in desired_secret.items()) for r in confirmed_secret):
             raise error_type('Verifikasi secret setelah pembaruan gagal.')
-        confirmed = read('/ip/firewall/nat', '.id,chain,action,protocol,dst-port,dst-address,to-addresses,to-ports,disabled,comment')
+        confirmed = read('/ip/firewall/nat', NAT_FIELDS)
         for _, desired in plans:
             if not any(all(normalized(k, rule.get(k, '')) == v for k, v in desired.items()) for rule in confirmed):
                 raise error_type('Verifikasi NAT setelah pembaruan gagal.')
@@ -164,7 +213,7 @@ def sync_router_network(core, router_id, network, local_address, services, dst_a
             suffix = ' Periksa secret/NAT jika terjadi timeout; hasil request mungkin sudah diterapkan.'
         if rollback_errors:
             suffix += ' Pemulihan gagal: ' + '; '.join(rollback_errors)
-        raise error_type(f'Sinkronisasi gagal: {exc}.{suffix}') from exc
+        raise error_type(f'{str(exc).rstrip(". ")}{suffix}') from exc
 
     # Reconnect only after secret/NAT verification and database commit. Do not
     # roll back committed configuration if the client takes time to reconnect.

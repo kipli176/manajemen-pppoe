@@ -181,6 +181,13 @@ atau kegagalan baca menghentikan pembaruan. Jika perubahan secret/NAT gagal, sis
 mencoba memulihkan konfigurasi lama dan tidak menyimpan IP baru di database.
 Kegagalan pemulihan atau timeout dilaporkan untuk pemeriksaan langsung di MikroTik.
 
+Pemeriksaan benturan port melewati rule nonaktif/invalid dan action `passthrough`/`log`.
+Jika kedua rule memiliki batasan alamat tujuan yang tidak beririsan, port yang sama
+tidak dianggap bertabrakan. Rule aktif tanpa batasan port yang dapat menghentikan atau
+mengalihkan trafik tetap diperiksa; rule dinamis tidak otomatis diabaikan.
+Pesan benturan menampilkan ID, action, port, tujuan, komentar, dan kondisi Hotspot/interface
+yang tersedia agar rule penghalang bisa dikenali tanpa menghapus rule secara coba-coba.
+
 Kegagalan reconnect atau sinkron tagihan setelah konfigurasi jaringan tersimpan dilaporkan
 sebagai hasil sebagian: IP baru tetap tersimpan, tagihan lama dipertahankan. Klik tombol
 yang sama setelah koneksi pulih untuk menyelesaikan sinkronisasi. Klik ulang tidak
