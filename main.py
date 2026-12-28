@@ -347,8 +347,14 @@ def _home_router_rows() -> List[Dict[str, Any]]:
     for idx, item in enumerate(core.list_routers(), start=1):
         row = dict(item)
         row["no"] = idx
-        is_online = bool(int(row.get("has_router_auth") or 0))
-        row["is_online"] = bool(is_online)
+        try:
+            status = core.get_router_l2tp_status(int(row["id"]))
+        except CoreError:
+            status = {"is_online": False, "active_address": "", "active_uptime": ""}
+        is_online = bool(status.get("is_online"))
+        row["is_online"] = is_online
+        row["active_address"] = str(status.get("active_address") or "")
+        row["active_uptime"] = str(status.get("active_uptime") or "")
         row["status_label"] = "Online" if is_online else "Offline"
         row["status_emoji"] = "\U0001F7E2" if is_online else "\u26AA"
         rows.append(row)

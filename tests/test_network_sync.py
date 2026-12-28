@@ -247,6 +247,38 @@ class NetworkSyncTests(unittest.TestCase):
                 self.assertNotIn('index_error', session)
 
 
+class HomeStatusTests(unittest.TestCase):
+    def test_home_uses_live_l2tp_status_not_saved_api_credentials(self):
+        with patch('core.MikroTikCore', return_value=object()):
+            import main
+        rows = [
+            {'id': 1, 'has_router_auth': 1, 'label': 'connected'},
+            {'id': 2, 'has_router_auth': 1, 'label': 'offline'},
+            {'id': 3, 'has_router_auth': 0, 'label': 'connected-without-api-auth'},
+        ]
+        statuses = {
+            1: {'is_online': True, 'active_address': '100.64.16.2', 'active_uptime': '2h'},
+            2: {'is_online': False},
+            3: {'is_online': True, 'active_address': '100.64.16.4', 'active_uptime': '5m'},
+        }
+        with patch.object(main.core, 'list_routers', return_value=rows), \
+             patch.object(main.core, 'get_router_l2tp_status', side_effect=lambda router_id: statuses[router_id]):
+            result = main._home_router_rows()
+        self.assertEqual([r['is_online'] for r in result], [True, False, True])
+        self.assertEqual([r['status_label'] for r in result], ['Online', 'Offline', 'Online'])
+        self.assertEqual(result[0]['active_address'], '100.64.16.2')
+
+    def test_rest_failure_means_offline_on_home(self):
+        with patch('core.MikroTikCore', return_value=object()):
+            import main
+        rows = [{'id': 1, 'has_router_auth': 1, 'label': 'uncertain'}]
+        with patch.object(main.core, 'list_routers', return_value=rows), \
+             patch.object(main.core, 'get_router_l2tp_status', side_effect=CoreError('timeout')):
+            result = main._home_router_rows()
+        self.assertFalse(result[0]['is_online'])
+        self.assertEqual(result[0]['status_label'], 'Offline')
+
+
 class NatConflictTests(unittest.TestCase):
     def test_non_intercepting_rules(self):
         for extra in ({'disabled': 'true'}, {'disabled': True}, {'invalid': 'true'},
