@@ -144,7 +144,7 @@ dan aturan NAT pada server pusat. Restart aplikasi setelah mengubah `.env`.
 
 ## Notifikasi WhatsApp dan QRIS
 
-- `WA_SEND_MESSAGE_URL`: endpoint teks (default `https://wa.sukipli.work/send-message`). Jika belum diatur, konfigurasi lama `WA_GATEWAY_URL` tetap digunakan.
+- `WA_SEND_MESSAGE_URL`: endpoint teks (default `https://wa.sukipli.work/send-message`).
 - `WA_SEND_IMAGE_URL`: endpoint gambar (default `https://wa.sukipli.work/send-image`).
 - `WA_QRIS_STATIC_PAYLOAD`: payload merchant QRIS; default payload Kipli Net yang diberikan pemilik proyek.
 - `WA_TIMEOUT`: timeout pengiriman dalam detik (default `20`).
