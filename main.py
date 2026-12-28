@@ -1009,9 +1009,15 @@ def sync_router():
         router_id = int(request.form.get("router_id") or "")
         result = core.sync_router_data(router_id)
         session["index_ok"] = (
-            f"Sinkronisasi {result['label']} berhasil: {result['user_count']} pelanggan, "
-            f"tagihan router Rp {result['monthly_fee']:,}."
+            f"Sinkron {result['label']}: IP {result['old_ip']} -> {result['ip']}; "
+            f"secret L2TP sesuai dan {result['nat_changed']} rule NAT diperbarui."
         )
+        if result['billing_synced']:
+            session["index_ok"] += (
+                f" {result['user_count']} pelanggan; tagihan router Rp {result['monthly_fee']:,}."
+            )
+        if result['warnings']:
+            session["index_error"] = " ".join(result['warnings'])
     except ValueError:
         session["index_error"] = "Router ID tidak valid."
     except Exception as exc:

@@ -1,0 +1,199 @@
+import copy
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from core import CoreError, MikroTikCore
+
+
+class NetworkSyncTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.core = MikroTikCore(str(Path(temp.name) / 'test.db'))
+        self.router_id = self.core.add_router('Test', '10.168.0.2', 8728, 'api', 'pass', l2tp_username='billing_test')
+        self.active = [{'.id': '*A', 'name': 'billing_test', 'service': 'l2tp', 'address': '10.168.0.2'}]
+        self.secrets = [{'.id': '*S', 'name': 'billing_test', 'service': 'l2tp',
+                         'local-address': '10.168.0.1', 'remote-address': '10.168.0.2'}]
+        self.rules = [dict(zip(('.id', 'comment', 'dst-port', 'to-ports'), values),
+                           chain='dstnat', action='dst-nat', protocol='tcp', disabled='false',
+                           **{'to-addresses': '10.168.0.2'}) for values in (
+            ('*1', 'auto-webfig pop=Test ip=10.168.0.2', '6002', '80'),
+            ('*2', 'auto-winbox pop=Test ip=10.168.0.2', '7002', '8291'))]
+        self.mutations = []
+        self.fail_at = None
+        self.fail_reads = False
+        self.silent_write = False
+        self.reconnect = True
+        self.original = copy.deepcopy(self.rules)
+        self.original_secrets = copy.deepcopy(self.secrets)
+        self.addCleanup(patch.stopall)
+        patch('network_sync.time.sleep').start()
+        patch('core.ROS7_L2TP_REMOTE_NETWORK', '100.64.16.0/24').start()
+        patch('core.ROS7_L2TP_LOCAL_ADDRESS', '100.64.16.1').start()
+        patch('core.ROS7_WEBFIG_PORT_PREFIX', 6000).start()
+        patch('core.ROS7_WINBOX_PORT_PREFIX', 7000).start()
+
+    def rest(self, method, path, query=None, payload=None):
+        if method == 'GET':
+            if self.fail_reads:
+                raise CoreError('offline')
+            return copy.deepcopy({'/ppp/active': self.active, '/ppp/secret': self.secrets, '/ip/firewall/nat': self.rules}[path])
+        self.mutations.append((method, path, payload))
+        if self.fail_at == len(self.mutations):
+            raise CoreError('injected failure')
+        if self.silent_write:
+            return {}
+        if method == 'PATCH':
+            rows = self.secrets if path.startswith('/ppp/secret/') else self.rules
+            row = next(r for r in rows if r['.id'] == path.split('/')[-1])
+            row.update(payload)
+            return copy.deepcopy(row)
+        if method == 'PUT':
+            row = {'.id': '*new' + str(len(self.rules)), **payload}
+            self.rules.append(row)
+            return copy.deepcopy(row)
+        if method == 'DELETE':
+            if path.startswith('/ppp/active/'):
+                row = next(r for r in self.active if r['.id'] == path.split('/')[-1])
+                self.active.remove(row)
+                if self.reconnect:
+                    self.active.append({**row, '.id': '*reconnected', 'address': self.secrets[0]['remote-address']})
+            else:
+                self.rules[:] = [r for r in self.rules if r['.id'] != path.split('/')[-1]]
+            return {}
+        raise AssertionError(method)
+
+    def sync(self):
+        with patch.object(self.core, '_ros7_rest_request', side_effect=self.rest):
+            return self.core.sync_router_network(self.router_id)
+
+    def test_allocates_from_env_updates_all_and_is_idempotent(self):
+        result = self.sync()
+        self.assertEqual(result['source'], 'allocated')
+        self.assertEqual(self.core.get_router(self.router_id).ip, '100.64.16.2')
+        self.assertEqual(self.secrets[0]['remote-address'], '100.64.16.2')
+        self.assertEqual(self.secrets[0]['local-address'], '100.64.16.1')
+        self.assertEqual([r['to-addresses'] for r in self.rules], ['100.64.16.2'] * 2)
+        self.assertEqual(self.active[0]['address'], '100.64.16.2')
+        self.assertFalse(result['connection_pending'])
+        self.mutations.clear()
+        self.assertEqual(self.sync()['nat_changed'], 0)
+        self.assertEqual(self.mutations, [])
+
+    def test_skips_ips_used_in_database_active_secret_and_nat(self):
+        self.core.add_router('Other', '100.64.16.2', 8728, 'api', 'pass')
+        self.active.append({'.id': '*B', 'name': 'other', 'service': 'l2tp', 'address': '100.64.16.3'})
+        self.secrets.append({'.id': '*T', 'name': 'another', 'service': 'l2tp', 'remote-address': '100.64.16.4'})
+        self.rules.append({'.id': '*N', 'chain': 'srcnat', 'to-addresses': '100.64.16.5'})
+        self.assertEqual(self.sync()['ip'], '100.64.16.6')
+        self.assertEqual([r['dst-port'] for r in self.rules[:2]], ['6006', '7006'])
+        self.assertEqual(self.active[1]['address'], '100.64.16.6')
+        self.assertTrue(any(r['name'] == 'other' and r['address'] == '100.64.16.3' for r in self.active))
+
+    def test_offline_allocates_and_creates_missing_nat(self):
+        self.active = []
+        self.rules = []
+        result = self.sync()
+        self.assertEqual(result['ip'], '100.64.16.2')
+        self.assertTrue(result['connection_pending'])
+        self.assertEqual(len(self.rules), 2)
+
+    def test_failure_restores_secret_nat_and_database(self):
+        self.fail_at = 3
+        with self.assertRaises(CoreError):
+            self.sync()
+        self.assertEqual(self.rules, self.original)
+        self.assertEqual(self.secrets, self.original_secrets)
+        self.assertEqual(self.core.get_router(self.router_id).ip, '10.168.0.2')
+        self.assertFalse(any(path.startswith('/ppp/active/') for _, path, _ in self.mutations))
+
+    def test_failed_creation_removes_first_created_rule(self):
+        self.rules = []
+        self.fail_at = 3
+        with self.assertRaises(CoreError):
+            self.sync()
+        self.assertEqual(self.rules, [])
+        self.assertEqual(self.secrets, self.original_secrets)
+
+    def test_port_collision_makes_no_changes(self):
+        self.rules.append({'.id': '*X', 'chain': 'dstnat', 'protocol': 'tcp', 'dst-port': '7000-7100'})
+        with self.assertRaises(CoreError):
+            self.sync()
+        self.assertEqual(self.mutations, [])
+
+    def test_exhausted_subnet_and_read_failure_make_no_changes(self):
+        self.core.add_router('Other', '100.64.16.2', 8728, 'api', 'pass')
+        with patch('core.ROS7_L2TP_REMOTE_NETWORK', '100.64.16.0/30'), self.assertRaisesRegex(CoreError, 'Tidak ada IP'):
+            self.sync()
+        self.fail_reads = True
+        with self.assertRaises(CoreError):
+            self.sync()
+        self.assertEqual(self.mutations, [])
+
+    def test_missing_secret_makes_no_changes(self):
+        self.secrets = []
+        with self.assertRaises(CoreError):
+            self.sync()
+        self.assertEqual(self.mutations, [])
+
+    def test_verification_failure_keeps_database_ip(self):
+        self.silent_write = True
+        with self.assertRaisesRegex(CoreError, 'Verifikasi secret'):
+            self.sync()
+        self.assertEqual(self.core.get_router(self.router_id).ip, '10.168.0.2')
+
+    def test_reconnect_failure_keeps_committed_configuration(self):
+        self.fail_at = 4
+        result = self.sync()
+        self.assertTrue(result['warnings'])
+        self.assertTrue(result['connection_pending'])
+        self.assertEqual(self.core.get_router(self.router_id).ip, '100.64.16.2')
+        self.assertEqual(self.secrets[0]['remote-address'], '100.64.16.2')
+
+    def test_unified_sync_migrates_then_updates_billing(self):
+        source = dict(router=self.core.get_router(self.router_id), user_names=['alice'])
+        with patch.object(self.core, '_ros7_rest_request', side_effect=self.rest), \
+             patch.object(self.core, '_collect_payment_user_sources', return_value=source):
+            result = self.core.sync_router_data(self.router_id)
+        self.assertTrue(result['billing_synced'])
+        self.assertEqual(result['monthly_fee'], 500)
+        self.assertEqual(result['ip'], '100.64.16.2')
+
+    def test_pending_connection_preserves_billing(self):
+        self.reconnect = False
+        with self.core._db() as conn:
+            conn.execute('UPDATE routers SET monthly_fee=1000 WHERE id=?', (self.router_id,))
+        with patch.object(self.core, '_ros7_rest_request', side_effect=self.rest), \
+             patch.object(self.core, '_collect_payment_user_sources') as collect:
+            result = self.core.sync_router_data(self.router_id)
+            collect.assert_not_called()
+        self.assertFalse(result['billing_synced'])
+        self.assertTrue(result['warnings'])
+        with self.core._db() as conn:
+            self.assertEqual(conn.execute('SELECT monthly_fee FROM routers WHERE id=?', (self.router_id,)).fetchone()[0], 1000)
+
+    def test_admin_has_one_sync_button_and_protects_route(self):
+        with patch('core.MikroTikCore', return_value=self.core):
+            import main
+        with patch.object(main, 'core', self.core), patch.object(self.core, '_ros7_rest_request', side_effect=self.rest), \
+             patch.object(self.core, '_collect_payment_user_sources', side_effect=CoreError('api unavailable')):
+            client = main.app.test_client()
+            self.assertEqual(client.post('/routers/sync').status_code, 401)
+            with client.session_transaction() as session:
+                session['admin_logged_in'] = True
+                session['_form_csrf_token'] = 'token'
+            client.post('/routers/sync', data={'router_id': self.router_id})
+            self.assertEqual(self.mutations, [])
+            client.post('/routers/sync', data={'router_id': self.router_id, '_csrf_token': 'token'})
+            self.assertEqual(self.core.get_router(self.router_id).ip, '100.64.16.2')
+            with patch.object(self.core, 'run_hourly_router_billing_check'):
+                page = client.get('/administrator')
+                self.assertEqual(page.status_code, 200)
+                self.assertEqual(page.data.count(b'>Sinkron Data</button>'), 1)
+                self.assertNotIn(b'sync-network', page.data)
+                self.assertNotIn(b'>Sinkron Tagihan</button>', page.data)
+            with client.session_transaction() as session:
+                # The template consumed the flash messages on GET.
+                self.assertNotIn('index_error', session)

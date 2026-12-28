@@ -31,7 +31,7 @@
   <div class="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{{ index_ok }}</div>
   {% endif %}
   <div class="mb-4 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-700">
-    Penambahan router melalui registrasi publik. Gunakan Sinkron Data pada setiap router untuk memperbarui pelanggan dan tagihan.
+    Penambahan router melalui registrasi publik. Sinkron Data menyelaraskan IP, secret L2TP, NAT, pelanggan, dan tagihan. Perubahan IP menyambungkan ulang L2TP router terkait.
   </div>
 
   <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -91,7 +91,7 @@
                 Tagihan: Rp {{ "{:,.0f}".format(item.monthly_fee).replace(",", ".") }}
               </div>
               <div class="text-xs text-slate-500">
-                Sinkron terakhir: {{ item.billing_updated_at or "Belum pernah" }} (UTC)<br>
+                Sinkron tagihan terakhir: {{ item.billing_updated_at or "Belum pernah" }} (UTC)<br>
                 Jatuh tempo: tgl {{ item.billing_day }} |
                 Wajib lunas: {{ item.required_paid_label }}
               </div>

@@ -110,8 +110,8 @@ Endpoint admin:
 Subnet L2TP menggunakan `100.64.16.0/24`: alamat lokal server `100.64.16.1`,
 dan alokasi IP remote router `100.64.16.2` sampai `100.64.16.254` (melewati IP yang sudah dipakai).
 Perubahan konfigurasi ini berlaku untuk alokasi baru. Router yang sudah terdaftar
-tetap memakai IP tersimpan; migrasinya perlu menyelaraskan database, secret L2TP,
-dan aturan NAT pada server pusat. Restart aplikasi setelah mengubah `.env`.
+tetap memakai IP tersimpan sampai admin menjalankan **Sinkron Data**.
+Sinkron Data mengalokasikan IP dari subnet tersebut serta memperbarui secret L2TP dan NAT. Restart aplikasi setelah mengubah `.env`.
 
 ### Proxy Port Remote
 - `WEBFIG_PROXY_HOST` (default: `server.kipli.net`)
@@ -126,7 +126,7 @@ dan aturan NAT pada server pusat. Restart aplikasi setelah mengubah `.env`.
 1. Pemilik router daftar dari halaman register billing.
 2. Sistem membuat akun L2TP ke server pusat + simpan data router.
 3. Pemilik login billing per router.
-4. Admin menekan **Sinkron Data** pada router di halaman Administrator untuk menyinkronkan pelanggan dari active/secret ke payment_state dan menghitung tagihan router. Login, membuka daftar pembayaran, dan pengingat tidak menyinkronkan daftar pelanggan otomatis. Kredensial API router harus sudah tersimpan melalui login pemilik atau edit router di admin. Kegagalan mengambil data mempertahankan hasil sinkron sebelumnya.
+4. Admin menekan **Sinkron Data** pada router di halaman Administrator untuk menyelaraskan IP, secret L2TP, NAT, lalu menyinkronkan pelanggan dari active/secret ke payment_state dan menghitung tagihan router. Login, membuka daftar pembayaran, dan pengingat tidak menyinkronkan daftar pelanggan otomatis. Kredensial API router harus sudah tersimpan melalui login pemilik atau edit router di admin. Kegagalan mengambil data mempertahankan hasil sinkron sebelumnya.
 5. Jika billing router belum lunas, menu tertentu dikunci sampai admin menandai bayar.
 
 ## Catatan Operasional
@@ -163,3 +163,28 @@ QRIS ini tidak menyediakan webhook pembayaran, nomor transaksi unik, maupun keda
 Status lunas tetap dikonfirmasi admin. Uji pemindaian dengan aplikasi pembayaran sebelum pemakaian operasional.
 
 Referensi struktur EMV: [spesifikasi merchant-presented QR, HKMA](https://www.hkma.gov.hk/media/eng/doc/key-functions/financial-infrastructure/infrastructure/retail-payment-initiatives/Common_QR_Code_Specification.pdf).
+
+## Satu tombol Sinkron Data
+
+Pada halaman Administrator, **Sinkron Data** menjalankan satu alur:
+
+1. Membaca subnet `ROS7_L2TP_REMOTE_NETWORK` dan alamat server `ROS7_L2TP_LOCAL_ADDRESS` dari konfigurasi `.env` yang dimuat saat aplikasi mulai.
+2. Mencocokkan username L2TP tersimpan dengan secret server pusat. Membaca database, active, secret, dan NAT untuk menghindari penggunaan IP akun lain.
+3. Mempertahankan IP router jika sudah valid dalam subnet dan tidak bentrok. Jika tidak, mengambil IP host kosong pertama; alamat network, broadcast, dan server tidak dialokasikan.
+4. Memperbarui `local-address` serta `remote-address` secret L2TP dan rule NAT aplikasi `auto-webfig`/`auto-winbox`. Port publik mengikuti prefix + oktet terakhir IP.
+5. Membaca ulang secret/NAT untuk verifikasi, kemudian menyimpan IP ke database. Alokasi memakai transaksi database untuk menyerialkan permintaan sinkron bersamaan.
+6. Bila sesi L2TP masih menggunakan alamat lama atau alamat lokal berubah, memutus hanya sesi akun terkait agar client menyambung kembali dengan konfigurasi baru. Sistem memeriksa koneksi ulang selama maksimal tiga jeda satu detik, di luar waktu request REST.
+7. Setelah L2TP tersedia pada IP tujuan, menyinkronkan pelanggan dan tagihan melalui API router.
+
+Rule NAT manual tidak diambil alih. Benturan port, pemetaan akun ambigu, subnet penuh,
+atau kegagalan baca menghentikan pembaruan. Jika perubahan secret/NAT gagal, sistem
+mencoba memulihkan konfigurasi lama dan tidak menyimpan IP baru di database.
+Kegagalan pemulihan atau timeout dilaporkan untuk pemeriksaan langsung di MikroTik.
+
+Kegagalan reconnect atau sinkron tagihan setelah konfigurasi jaringan tersimpan dilaporkan
+sebagai hasil sebagian: IP baru tetap tersimpan, tagihan lama dipertahankan. Klik tombol
+yang sama setelah koneksi pulih untuk menyelesaikan sinkronisasi. Klik ulang tidak
+mengalokasikan IP baru bila IP sekarang sudah sesuai dan tidak bentrok.
+
+Referensi: [RouterOS PPP AAA ? alamat secret dan disconnect sesi](https://manual.mikrotik.com/docs/authentication-authorization-accounting/ppp-aaa/),
+[RouterOS REST API](https://manual.mikrotik.com/docs/developer-guides/rest-api/).

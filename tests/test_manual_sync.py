@@ -26,11 +26,11 @@ class ManualSyncTests(unittest.TestCase):
 
     def test_sync_updates_users_and_fee_and_preserves_existing_payment(self):
         with patch.object(self.core, '_collect_payment_user_sources', return_value=self.source(['alice'])):
-            self.core.sync_router_data(self.router_id)
+            self.core._sync_router_billing_data(self.router_id)
         with self.core._db() as conn:
             conn.execute("UPDATE payment_state SET monthly_fee=150000, paid_until_month='2026-12'")
         with patch.object(self.core, '_collect_payment_user_sources', return_value=self.source(['alice', 'bob'])):
-            result = self.core.sync_router_data(self.router_id)
+            result = self.core._sync_router_billing_data(self.router_id)
         self.assertEqual(result['monthly_fee'], 2 * ROUTER_BASE_FEE_PER_USER)
         with self.core._db() as conn:
             row = conn.execute("SELECT monthly_fee, paid_until_month FROM payment_state WHERE secret_name='alice'").fetchone()
@@ -38,7 +38,7 @@ class ManualSyncTests(unittest.TestCase):
         before = self.snapshot()
         with patch.object(self.core, '_collect_payment_user_sources', side_effect=CoreError('offline')):
             with self.assertRaises(CoreError):
-                self.core.sync_router_data(self.router_id)
+                self.core._sync_router_billing_data(self.router_id)
         self.assertEqual(self.snapshot(), before)
 
     def test_login_and_payment_read_do_not_sync(self):
@@ -66,9 +66,10 @@ class ManualSyncTests(unittest.TestCase):
             with patch.object(self.core, 'sync_router_data') as sync:
                 client.post('/routers/sync', data={'router_id': self.router_id})
                 sync.assert_not_called()
-            with patch.object(self.core, '_collect_payment_user_sources', return_value=self.source(['alice'])):
+            with patch.object(self.core, 'sync_router_data', return_value=dict(label='Test', old_ip='100.64.16.2', ip='100.64.16.2', nat_changed=0, billing_synced=True, user_count=1, monthly_fee=500, warnings=[])) as sync:
                 response = client.post('/routers/sync', data={'router_id': self.router_id, '_csrf_token': 'test-token'})
                 self.assertEqual(response.status_code, 302)
+                sync.assert_called_once_with(self.router_id)
             with patch.object(self.core, 'run_hourly_router_billing_check'):
                 page = client.get('/administrator')
                 self.assertEqual(page.status_code, 200)

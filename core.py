@@ -1693,7 +1693,37 @@ class MikroTikCore:
 
         return result
 
+    def sync_router_network(self, router_id: int) -> Dict[str, Any]:
+        from network_sync import sync_router_network
+        return sync_router_network(
+            self, router_id, ROS7_L2TP_REMOTE_NETWORK, ROS7_L2TP_LOCAL_ADDRESS,
+            [('webfig', self._calc_webfig_port_from_router_ip, ROS7_WEBFIG_TO_PORT),
+             ('winbox', self._calc_winbox_port_from_router_ip, ROS7_WINBOX_TO_PORT)],
+            ROS7_WEBFIG_DST_ADDRESS, CoreError,
+        )
+
     def sync_router_data(self, router_id: int) -> Dict[str, Any]:
+        result = self.sync_router_network(router_id)
+        result["billing_synced"] = False
+        if result["connection_pending"]:
+            result["warnings"].append(
+                "IP, secret, dan NAT sudah tersimpan. L2TP belum terhubung pada IP tujuan; "
+                "tagihan lama dipertahankan. Klik Sinkron Data lagi setelah router terhubung."
+            )
+            return result
+        try:
+            billing = self._sync_router_billing_data(router_id)
+        except Exception as exc:
+            result["warnings"].append(
+                f"IP, secret, dan NAT sudah tersimpan, tetapi sinkron tagihan gagal: {exc}. "
+                "Data tagihan sebelumnya dipertahankan."
+            )
+        else:
+            result.update(billing)
+            result["billing_synced"] = True
+        return result
+
+    def _sync_router_billing_data(self, router_id: int) -> Dict[str, Any]:
         # Ambil kedua sumber sebelum menulis agar kegagalan koneksi tidak mengubah data.
         source = self._collect_payment_user_sources(router_id)
         router = source["router"]
